@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+
+# Rust / Tauri
+/src-tauri/target/
+/src-tauri/gen/
+
+
+# Local environment
+.env
+.env.*
+!.env.example

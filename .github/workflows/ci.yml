@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # whisper-rs needs CMake and libclang for bindgen. Install them
+      # explicitly instead of assuming the runner image provides them.
+      - name: Install CMake and LLVM
+        shell: pwsh
+        run: choco install cmake llvm --yes --no-progress
+
+      - name: Locate libclang
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          if (-not $found) {
+            throw "libclang.dll not found after installing LLVM; cannot build whisper-rs"
+          }
+          "LIBCLANG_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "Using LIBCLANG_PATH=$found"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The transcription regression test needs a real model; without one
+      # it skips the engine portion and CI would pass vacuously (M-01).
+      - name: Download Whisper model for tests
+        shell: pwsh
+        run: |
+          $model = Join-Path $env:RUNNER_TEMP "ggml-tiny.bin"
+          curl.exe -L --fail --show-error -o $model "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin"
+          "KAIZFLOW_TEST_MODEL_PATH=$model" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Typecheck and build frontend
+        run: pnpm build
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      # The streaming merge logic lives in src/native.ts; exercise it in
+      # CI so it cannot regress silently (S-03).
+      - name: Test transcript merge
+        run: pnpm test:merge
+
+      # Prove the production bundle (custom-protocol feature, NSIS/MSI
+      # config) builds, not just the dev-profile test binary (S-03).
+      - name: Build release bundle
+        run: pnpm tauri build
