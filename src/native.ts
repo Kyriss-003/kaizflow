@@ -56,10 +56,127 @@ export function getDictionaryPrompt(): string | null {
   return words.length > 0 ? words.join(", ") : null;
 }
 
+const browserPreviewState: {
+  capturing: boolean;
+  captureStartedAt: number;
+  closeToTray: boolean;
+  overlayVisible: boolean;
+  nextTranscriptId: number;
+  transcripts: Transcript[];
+} = {
+  capturing: false,
+  captureStartedAt: 0,
+  closeToTray: true,
+  overlayVisible: true,
+  nextTranscriptId: 1,
+  transcripts: [],
+};
+
+async function invokeBrowserStub<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  switch (command) {
+    case "get_transcription_status":
+      return { state: "ready", message: "Browser preview mode" } satisfies EngineStatus as T;
+    case "get_shortcut_status":
+      return { registered: false, message: "Global shortcuts require the desktop app." } satisfies ShortcutStatus as T;
+    case "list_input_devices":
+      return [{ index: 0, name: "Default Microphone", is_default: true }] satisfies AudioInputDevice[] as T;
+    case "list_transcripts":
+      return [...browserPreviewState.transcripts] as T;
+    case "get_capture_status":
+      return (browserPreviewState.capturing ? "listening" : "idle") as T;
+    case "start_capture":
+      browserPreviewState.capturing = true;
+      browserPreviewState.captureStartedAt = Date.now();
+      return undefined as T;
+    case "stop_capture": {
+      const durationMs = browserPreviewState.captureStartedAt
+        ? Math.max(0, Date.now() - browserPreviewState.captureStartedAt)
+        : 0;
+      browserPreviewState.capturing = false;
+      browserPreviewState.captureStartedAt = 0;
+      const sampleCount = Math.round((durationMs / 1000) * 16_000);
+      return { duration_ms: durationMs, sample_rate: 16_000, sample_count: sampleCount } satisfies CaptureSummary as T;
+    }
+    case "transcribe_live_snapshot":
+      return { text: "", samples: 0 } as T;
+    case "transcribe_tail":
+      return "" as T;
+    case "store_transcript": {
+      const text = typeof args?.text === "string" ? args.text : "";
+      const durationMs = typeof args?.durationMs === "number" ? args.durationMs : 0;
+      const entry: Transcript = {
+        id: browserPreviewState.nextTranscriptId++,
+        text,
+        created_at: Date.now(),
+        duration_ms: durationMs,
+      };
+      browserPreviewState.transcripts = [entry, ...browserPreviewState.transcripts];
+      return entry as T;
+    }
+    case "transcribe_capture": {
+      const durationMs = typeof args?.durationMs === "number" ? args.durationMs : 0;
+      const entry: Transcript = {
+        id: browserPreviewState.nextTranscriptId++,
+        text: "Local Whisper transcription requires the Tauri desktop app.",
+        created_at: Date.now(),
+        duration_ms: durationMs,
+      };
+      browserPreviewState.transcripts = [entry, ...browserPreviewState.transcripts];
+      return entry as T;
+    }
+    case "delete_transcript": {
+      const id = typeof args?.id === "number" ? args.id : null;
+      if (id !== null) {
+        browserPreviewState.transcripts = browserPreviewState.transcripts.filter((t) => t.id !== id);
+      }
+      return undefined as T;
+    }
+    case "insert_last_transcript": {
+      const targetId = typeof args?.id === "number" ? args.id : null;
+      const target =
+        targetId !== null
+          ? browserPreviewState.transcripts.find((t) => t.id === targetId)
+          : browserPreviewState.transcripts[0];
+      let copied = false;
+      if (target && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(target.text);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      return {
+        inserted: false,
+        copied_to_clipboard: copied,
+        message: copied
+          ? "Copied latest transcript to clipboard (auto-paste requires the desktop app)."
+          : "Auto-paste requires the desktop app.",
+      } satisfies PasteResult as T;
+    }
+    case "get_close_to_tray":
+      return browserPreviewState.closeToTray as T;
+    case "set_close_to_tray":
+      browserPreviewState.closeToTray = Boolean(args?.enabled);
+      return undefined as T;
+    case "get_overlay_visible":
+      return browserPreviewState.overlayVisible as T;
+    case "toggle_overlay":
+      browserPreviewState.overlayVisible = !browserPreviewState.overlayVisible;
+      return browserPreviewState.overlayVisible as T;
+    case "set_overlay_mode":
+      return undefined as T;
+    case "download_whisper_model":
+      return { state: "ready", message: "Browser preview mode — no model download required." } satisfies EngineStatus as T;
+    default:
+      throw new Error(`Unsupported command in browser preview: ${command}`);
+  }
+}
+
 export async function invokeNative<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const runtimeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
   if (!runtimeWindow.__TAURI_INTERNALS__) {
-    throw new Error("Desktop runtime unavailable.");
+    return invokeBrowserStub<T>(command, args);
   }
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(command, args);

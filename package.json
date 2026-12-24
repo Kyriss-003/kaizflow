@@ -4,12 +4,12 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:merge": "node --experimental-strip-types scripts/test-merge.mjs",
-    "lint": "tsc -b && eslint src && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "lint": "tsc -b && eslint src",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -180,6 +180,8 @@ export default function DashboardApp() {
     let unlistenLivePreview: (() => void) | undefined;
 
     const setupEvents = async () => {
+      const runtimeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
+      if (!runtimeWindow.__TAURI_INTERNALS__) return;
       try {
         const { listen } = await import("@tauri-apps/api/event");
         unlistenStatus = await listen<EngineStatus>("transcription-status", (event) => {

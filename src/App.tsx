@@ -192,6 +192,8 @@ export default function App() {
     let unlistenCaptureStatus: (() => void) | undefined;
 
     const setupListeners = async () => {
+      const runtimeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
+      if (!runtimeWindow.__TAURI_INTERNALS__) return;
       try {
         const { listen } = await import("@tauri-apps/api/event");
         // Push-to-talk: the pill is the single hotkey owner. Press starts,
