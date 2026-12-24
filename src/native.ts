@@ -1,3 +1,18 @@
+import {
+  DEFAULT_PREFERENCES,
+  PREFERENCES_KEY,
+  SNIPPETS_KEY,
+  TRANSCRIPT_EDITS_KEY,
+  processTranscriptText,
+  sanitizePreferences,
+  type KaizflowPreferences,
+  type Snippet,
+  type WaveformStyle,
+} from "./features.ts";
+
+export type { KaizflowPreferences, Snippet, WaveformStyle } from "./features.ts";
+export { isWaveformStyle } from "./features.ts";
+
 export type CaptureState = "idle" | "starting" | "listening" | "stopping" | "processing";
 export type CaptureSummary = { duration_ms: number; sample_rate: number; sample_count: number };
 export type Transcript = { id: number; text: string; created_at: number; duration_ms: number };
@@ -10,6 +25,14 @@ export type LiveSnapshot = { text: string; samples: number; at: number };
 export const MICROPHONE_KEY = "kaizflow:microphone";
 export const DICTIONARY_KEY = "kaizflow:dictionary";
 export const OVERLAY_POSITION_KEY = "kaizflow:overlay-position";
+export const WAVEFORM_STYLE_KEY = "kaizflow:waveform-style";
+
+export const WAVEFORM_STYLES: ReadonlyArray<{ id: WaveformStyle; label: string }> = [
+  { id: "bars", label: "Bars" },
+  { id: "mirror", label: "Mirror" },
+  { id: "wave", label: "Wave" },
+  { id: "dots", label: "Dots" },
+];
 /** RMS level gain applied to `capture-level` events in both windows. */
 export const LEVEL_GAIN = 6.5;
 /** Waveform bar weights for the overlay pill (9 bars). */
@@ -54,6 +77,141 @@ export function getSavedDictionary(): string[] {
 export function getDictionaryPrompt(): string | null {
   const words = getSavedDictionary().filter((w) => w.trim().length > 0);
   return words.length > 0 ? words.join(", ") : null;
+}
+
+export function getSavedPreferences(): KaizflowPreferences {
+  try {
+    const raw = localStorage.getItem(PREFERENCES_KEY);
+    const legacyWaveform = localStorage.getItem(WAVEFORM_STYLE_KEY);
+    if (!raw) return sanitizePreferences(null, legacyWaveform);
+    return sanitizePreferences(JSON.parse(raw), legacyWaveform);
+  } catch {
+    return DEFAULT_PREFERENCES;
+  }
+}
+
+export function savePreferences(prefs: KaizflowPreferences): void {
+  try {
+    localStorage.setItem(PREFERENCES_KEY, JSON.stringify(prefs));
+    localStorage.setItem(WAVEFORM_STYLE_KEY, prefs.waveformStyle);
+  } catch {
+    // Selection still applies for the current session.
+  }
+  emitCrossWindow("preferences-changed", prefs);
+  emitCrossWindow("waveform-style-changed", prefs.waveformStyle);
+}
+
+export function getSavedWaveformStyle(): WaveformStyle {
+  return getSavedPreferences().waveformStyle;
+}
+
+export function saveWaveformStyle(style: WaveformStyle): void {
+  const current = getSavedPreferences();
+  savePreferences({ ...current, waveformStyle: style });
+}
+
+export function getSavedSnippets(): Snippet[] {
+  try {
+    const raw = localStorage.getItem(SNIPPETS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is Snippet =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as Snippet).id === "string" &&
+        typeof (item as Snippet).trigger === "string" &&
+        typeof (item as Snippet).expansion === "string" &&
+        typeof (item as Snippet).enabled === "boolean",
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveSnippets(snippets: Snippet[]): void {
+  try {
+    localStorage.setItem(SNIPPETS_KEY, JSON.stringify(snippets));
+  } catch {
+    // Keep session usable if storage is unavailable.
+  }
+  emitCrossWindow("snippets-changed", snippets);
+}
+
+export function getTranscriptEdits(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(TRANSCRIPT_EDITS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveTranscriptEdit(id: number, text: string): void {
+  try {
+    const edits = getTranscriptEdits();
+    edits[String(id)] = text;
+    localStorage.setItem(TRANSCRIPT_EDITS_KEY, JSON.stringify(edits));
+  } catch {
+    // Best-effort persistence overlay until native update_transcript is added.
+  }
+}
+
+export function deleteTranscriptEdit(id: number): void {
+  try {
+    const edits = getTranscriptEdits();
+    if (!(String(id) in edits)) return;
+    delete edits[String(id)];
+    localStorage.setItem(TRANSCRIPT_EDITS_KEY, JSON.stringify(edits));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+export function clearTranscriptEdits(): void {
+  try {
+    localStorage.removeItem(TRANSCRIPT_EDITS_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+export function applyTranscriptEdits(items: Transcript[]): Transcript[] {
+  const edits = getTranscriptEdits();
+  return items.map((item) => {
+    const override = edits[String(item.id)];
+    return typeof override === "string" ? { ...item, text: override } : item;
+  });
+}
+
+export function emitCrossWindow(event: string, payload: unknown): void {
+  const runtimeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
+  if (!runtimeWindow.__TAURI_INTERNALS__) return;
+  void import("@tauri-apps/api/event")
+    .then(({ emit }) => emit(event, payload))
+    .catch((error: unknown) => console.warn(`Could not emit ${event}`, error));
+}
+
+export function resolveEffectivePillTone(theme: KaizflowPreferences["pillTheme"]): "light" | "dark" {
+  // Returns waveform tone: "light" ink for dark pill, "dark" ink for light pill.
+  if (theme === "light") return "dark";
+  if (theme === "dark") return "light";
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+export function isTauriRuntime(): boolean {
+  return Boolean((window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
 const browserPreviewState: {
@@ -238,7 +396,12 @@ export async function finishDictation(
   summary: CaptureSummary,
   snapshot: LiveSnapshot | null,
   prompt: string | null,
+  options?: { preferences?: KaizflowPreferences; snippets?: Snippet[] },
 ): Promise<Transcript> {
+  const prefs = options?.preferences ?? getSavedPreferences();
+  const snippets = options?.snippets ?? getSavedSnippets();
+  const postProcess = (raw: string) => processTranscriptText(raw, prefs, snippets);
+
   // The snapshot's sample count lags real time by however long its
   // transcription took, so allow up to ~10s of uncovered audio: the tail
   // transcription below covers that gap (still far cheaper than a full
@@ -262,7 +425,7 @@ export async function finishDictation(
       // silently, so fall through to a full transcription (S-15).
       if (snapshot.samples >= summary.sample_count - 8_000) {
         return invokeNative<Transcript>("store_transcript", {
-          text: snapshot.text,
+          text: postProcess(snapshot.text),
           durationMs: summary.duration_ms,
         });
       }
@@ -271,15 +434,30 @@ export async function finishDictation(
     if (overlap > 0) {
       const merged = mergeTranscripts(snapshot.text, tail);
       return invokeNative<Transcript>("store_transcript", {
-        text: merged,
+        text: postProcess(merged),
         durationMs: summary.duration_ms,
       });
     }
     // No confident overlap: the tail wording differs from the snapshot, so
     // merging could duplicate speech. Fall through to a full transcription.
   }
-  return invokeNative<Transcript>("transcribe_capture", {
+  const raw = await invokeNative<Transcript>("transcribe_capture", {
     durationMs: summary.duration_ms,
     prompt,
   });
+  const processed = postProcess(raw.text);
+  if (processed !== raw.text && processed.trim().length > 0) {
+    // Store the cleaned/snippet-expanded version so insert_last_transcript
+    // pastes the exact transformed text on Windows without requiring a Rust change.
+    const stored = await invokeNative<Transcript>("store_transcript", {
+      text: processed,
+      durationMs: summary.duration_ms,
+    });
+    await invokeNative("delete_transcript", { id: raw.id }).catch((error: unknown) =>
+      console.warn("Could not remove uncleaned raw transcript", error),
+    );
+    emitCrossWindow("transcript-deleted", raw.id);
+    return stored;
+  }
+  return raw;
 }

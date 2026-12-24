@@ -1,21 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LayoutGrid, Loader2, Mic, Square } from "lucide-react";
+import { EyeOff, LayoutGrid, Loader2, Mic, Square, X } from "lucide-react";
+import {
+  PREFERENCES_KEY,
+  countWords,
+  formatElapsedTimer,
+  sanitizePreferences,
+  type KaizflowPreferences,
+} from "./features";
 import {
   LEVEL_GAIN,
   OVERLAY_POSITION_KEY,
-  PILL_WAVE_BARS,
+  WAVEFORM_STYLE_KEY,
   finishDictation,
   getDictionaryPrompt,
   getSavedMic,
+  getSavedPreferences,
   invokeNative,
+  isWaveformStyle,
   queryCaptureActive,
+  resolveEffectivePillTone,
   type CaptureState,
   type CaptureSummary,
   type LiveSnapshot,
   type PasteResult,
 } from "./native";
+import { pauseInWindowMedia, playChime } from "./sound";
+import WaveformVisualizer from "./WaveformVisualizer";
 
 type Notice = { title: string; detail?: string; isError?: boolean } | null;
+
+const SILENCE_LEVEL_THRESHOLD = 0.06;
 
 export default function App() {
   const [captureState, setCaptureState] = useState<CaptureState>("idle");
@@ -23,16 +37,27 @@ export default function App() {
   const [audioLevel, setAudioLevel] = useState(0);
   const [notice, setNotice] = useState<Notice>(null);
   const [liveText, setLiveText] = useState("");
+  const [prefs, setPrefs] = useState<KaizflowPreferences>(getSavedPreferences);
+  const [elapsedMs, setElapsedMs] = useState(0);
 
   const captureStateRef = useRef<CaptureState>("idle");
+  const prefsRef = useRef<KaizflowPreferences>(prefs);
   const snapshotRef = useRef<LiveSnapshot | null>(null);
   const snapshotBusyRef = useRef(false);
   const pendingStopRef = useRef(false);
+  const pendingCancelRef = useRef(false);
   const hotkeyStartedRef = useRef(false);
   const noticeTimerRef = useRef<number | null>(null);
+  const lastSoundAtRef = useRef(0);
+  const resumeMediaRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     captureStateRef.current = captureState;
   }, [captureState]);
+
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
 
   const showNotice = useCallback((title: string, detail?: string, isError = false) => {
     setNotice({ title, detail, isError });
@@ -53,31 +78,60 @@ export default function App() {
     );
   }, [expanded, notice, liveText]);
 
+  const resumePausedMedia = useCallback(() => {
+    if (resumeMediaRef.current) {
+      resumeMediaRef.current();
+      resumeMediaRef.current = null;
+    }
+  }, []);
+
   const startDictation = useCallback(async () => {
     if (captureStateRef.current !== "idle") return;
     captureStateRef.current = "starting";
     setCaptureState("starting");
     setAudioLevel(0);
     setLiveText("");
+    setElapsedMs(0);
     snapshotRef.current = null;
     pendingStopRef.current = false;
+    pendingCancelRef.current = false;
     try {
+      if (prefsRef.current.autoPauseMedia) {
+        resumeMediaRef.current = pauseInWindowMedia();
+      }
       const mic = getSavedMic();
       await invokeNative("start_capture", {
         deviceIndex: mic.index,
         expectedDeviceName: mic.name,
       });
+      if (pendingCancelRef.current) {
+        pendingCancelRef.current = false;
+        pendingStopRef.current = false;
+        await invokeNative<CaptureSummary>("stop_capture").catch(() => undefined);
+        resumePausedMedia();
+        captureStateRef.current = "idle";
+        setCaptureState("idle");
+        if (prefsRef.current.chimesEnabled) {
+          playChime("cancel", prefsRef.current.chimeVolume);
+        }
+        showNotice("Dictation cancelled");
+        return;
+      }
+      lastSoundAtRef.current = Date.now();
       captureStateRef.current = "listening";
       setCaptureState("listening");
-      // A stop requested during startup (quick push-to-talk tap) is
-      // queued in pendingStopRef; honor it now that we are listening.
+      if (prefsRef.current.chimesEnabled) {
+        playChime("start", prefsRef.current.chimeVolume);
+      }
       if (pendingStopRef.current) {
         pendingStopRef.current = false;
         await stopDictationRef.current?.();
       }
     } catch (err) {
+      resumePausedMedia();
       const message = err instanceof Error ? err.message : undefined;
       pendingStopRef.current = false;
+      pendingCancelRef.current = false;
       if (await queryCaptureActive()) {
         captureStateRef.current = "listening";
         setCaptureState("listening");
@@ -87,14 +141,13 @@ export default function App() {
         showNotice("Mic unavailable", message, true);
       }
     }
-  }, [showNotice]);
+  }, [showNotice, resumePausedMedia]);
 
-  const stopDictation = useCallback(async () => {
+  const cancelDictation = useCallback(async () => {
     hotkeyStartedRef.current = false;
+    pendingStopRef.current = false;
     if (captureStateRef.current === "starting") {
-      // Startup still in flight: queue the stop instead of dropping it,
-      // otherwise a quick push-to-talk tap orphans the recording (R-02).
-      pendingStopRef.current = true;
+      pendingCancelRef.current = true;
       return;
     }
     if (captureStateRef.current !== "listening") return;
@@ -102,47 +155,81 @@ export default function App() {
     setCaptureState("stopping");
     setAudioLevel(0);
     try {
+      await invokeNative<CaptureSummary>("stop_capture").catch(() => undefined);
+      if (prefsRef.current.chimesEnabled) {
+        playChime("cancel", prefsRef.current.chimeVolume);
+      }
+      showNotice("Dictation cancelled");
+    } finally {
+      resumePausedMedia();
+      snapshotRef.current = null;
+      setLiveText("");
+      setElapsedMs(0);
+      captureStateRef.current = "idle";
+      setCaptureState("idle");
+    }
+  }, [showNotice, resumePausedMedia]);
+
+  const stopDictation = useCallback(async () => {
+    hotkeyStartedRef.current = false;
+    if (captureStateRef.current === "starting") {
+      pendingStopRef.current = true;
+      return;
+    }
+    if (captureStateRef.current !== "listening") return;
+    captureStateRef.current = "stopping";
+    setCaptureState("stopping");
+    setAudioLevel(0);
+    if (prefsRef.current.chimesEnabled) {
+      playChime("stop", prefsRef.current.chimeVolume);
+    }
+    try {
       const summary = await invokeNative<CaptureSummary>("stop_capture");
       setCaptureState("processing");
-      const transcript = await finishDictation(summary, snapshotRef.current, getDictionaryPrompt());
-      const paste = await invokeNative<PasteResult>("insert_last_transcript", { id: transcript.id }).catch((error: unknown) => {
-        console.warn("Could not insert transcript", error);
-        return null;
+      const currentPrefs = prefsRef.current;
+      const transcript = await finishDictation(summary, snapshotRef.current, getDictionaryPrompt(), {
+        preferences: currentPrefs,
       });
+      const paste = await invokeNative<PasteResult>("insert_last_transcript", { id: transcript.id }).catch(
+        (error: unknown) => {
+          console.warn("Could not insert transcript", error);
+          return null;
+        },
+      );
+      if (currentPrefs.incognitoMode) {
+        void invokeNative("delete_transcript", { id: transcript.id }).catch((error: unknown) =>
+          console.warn("Could not remove incognito transcript", error),
+        );
+      }
+      if (currentPrefs.chimesEnabled) {
+        playChime("complete", currentPrefs.chimeVolume);
+      }
+      const snippet = transcript.text.slice(0, 72) + (transcript.text.length > 72 ? "…" : "");
       if (paste === null) {
-        showNotice(
-          "Transcribed — could not paste or copy",
-          transcript.text.slice(0, 72) + (transcript.text.length > 72 ? "…" : ""),
-          true,
-        );
+        showNotice("Transcribed — could not paste or copy", snippet, true);
       } else {
-        showNotice(
-          paste.inserted ? "Pasted" : "Copied to clipboard",
-          transcript.text.slice(0, 72) + (transcript.text.length > 72 ? "…" : ""),
-        );
+        const prefix = currentPrefs.incognitoMode ? " (not saved)" : "";
+        showNotice((paste.inserted ? "Pasted" : "Copied to clipboard") + prefix, snippet);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : undefined;
-      // Resync from the backend instead of matching error strings:
-      // if capture is no longer active, another window already stopped
-      // it — settle to idle without an error toast. Otherwise surface it.
       if (await queryCaptureActive()) {
         if (message) showNotice("Transcription failed", message, true);
       } else {
         console.warn("Stop/transcribe failed after capture already ended", err);
       }
     } finally {
+      resumePausedMedia();
       snapshotRef.current = null;
       setLiveText("");
+      setElapsedMs(0);
       captureStateRef.current = "idle";
       setCaptureState("idle");
     }
-  }, [showNotice]);
+  }, [showNotice, resumePausedMedia]);
 
   const stopDictationRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
-    // Latest-callback ref: startDictation (defined earlier) must invoke the
-    // current stopDictation without a render-time ref write.
     // eslint-disable-next-line react-hooks/immutability
     stopDictationRef.current = stopDictation;
   }, [stopDictation]);
@@ -154,6 +241,35 @@ export default function App() {
       await stopDictation();
     }
   }, [startDictation, stopDictation]);
+
+  // Live timer & optional hands-free silence auto-stop while listening.
+  useEffect(() => {
+    if (captureState !== "listening") return;
+    const startedAt = Date.now();
+    lastSoundAtRef.current = startedAt;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setElapsedMs(now - startedAt);
+      const timeoutSec = prefsRef.current.silenceTimeoutSec;
+      if (timeoutSec > 0 && now - startedAt > 1200 && now - lastSoundAtRef.current >= timeoutSec * 1000) {
+        void stopDictationRef.current?.();
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [captureState]);
+
+  // Cancel key (Esc) while listening or starting.
+  useEffect(() => {
+    if (!prefs.cancelKeyEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && (captureStateRef.current === "listening" || captureStateRef.current === "starting")) {
+        event.preventDefault();
+        void cancelDictation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [prefs.cancelKeyEnabled, cancelDictation]);
 
   // Live preview: transcribe the in-progress recording every few seconds
   // while listening so text appears before the user stops speaking.
@@ -169,9 +285,6 @@ export default function App() {
           if (snapshot.text.trim().length > 0) {
             snapshotRef.current = { text: snapshot.text, samples: snapshot.samples, at: Date.now() };
             setLiveText(snapshot.text);
-            // Single snapshot owner: broadcast so the dashboard preview
-            // and finish path share this snapshot instead of snapshotting
-            // independently (R-01).
             void import("@tauri-apps/api/event")
               .then(({ emit }) => emit("live-preview", snapshot))
               .catch((error: unknown) => console.warn("Could not broadcast live preview", error));
@@ -190,30 +303,55 @@ export default function App() {
     let unlistenStop: (() => void) | undefined;
     let unlistenLevel: (() => void) | undefined;
     let unlistenCaptureStatus: (() => void) | undefined;
+    let unlistenWaveformStyle: (() => void) | undefined;
+    let unlistenPreferences: (() => void) | undefined;
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === PREFERENCES_KEY && event.newValue) {
+        try {
+          setPrefs(sanitizePreferences(JSON.parse(event.newValue)));
+        } catch {
+          // Ignore malformed storage payload.
+        }
+      } else if (event.key === WAVEFORM_STYLE_KEY && isWaveformStyle(event.newValue)) {
+        const nextStyle = event.newValue;
+        setPrefs((prev) => ({ ...prev, waveformStyle: nextStyle }));
+      }
+    };
+    window.addEventListener("storage", handleStorage);
 
     const setupListeners = async () => {
       const runtimeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
       if (!runtimeWindow.__TAURI_INTERNALS__) return;
       try {
         const { listen } = await import("@tauri-apps/api/event");
-        // Push-to-talk: the pill is the single hotkey owner. Press starts,
-        // release stops (and finishes via the fast snapshot+tail path).
-        // Only a hotkey-started dictation is hotkey-stopped; click-started
-        // dictation ignores the release (R-04).
         unlistenStart = await listen("dictation-start", () => {
+          if (prefsRef.current.dictationMode === "toggle") {
+            if (captureStateRef.current === "idle") {
+              void startDictation();
+            } else if (captureStateRef.current === "listening") {
+              void stopDictation();
+            }
+            return;
+          }
+          // Push-to-talk mode (default).
           if (captureStateRef.current === "idle") {
             hotkeyStartedRef.current = true;
             void startDictation();
           }
         });
         unlistenStop = await listen("dictation-stop", () => {
+          if (prefsRef.current.dictationMode === "toggle") return;
           if (hotkeyStartedRef.current) {
             void stopDictation();
           }
         });
         unlistenLevel = await listen<number>("capture-level", (event) => {
-          const normalized = Math.min(1, Math.max(0, event.payload * LEVEL_GAIN));
+          const normalized = Math.min(1, Math.max(0, event.payload * LEVEL_GAIN * prefsRef.current.inputGain));
           setAudioLevel(normalized);
+          if (normalized >= SILENCE_LEVEL_THRESHOLD) {
+            lastSoundAtRef.current = Date.now();
+          }
         });
         unlistenCaptureStatus = await listen<string>("capture-status", (event) => {
           if (event.payload === "listening") {
@@ -222,6 +360,15 @@ export default function App() {
             setCaptureState((prev) => (prev === "listening" || prev === "stopping" ? "idle" : prev));
           }
         });
+        unlistenWaveformStyle = await listen<string>("waveform-style-changed", (event) => {
+          if (isWaveformStyle(event.payload)) {
+            const nextStyle = event.payload;
+            setPrefs((prev) => ({ ...prev, waveformStyle: nextStyle }));
+          }
+        });
+        unlistenPreferences = await listen<KaizflowPreferences>("preferences-changed", (event) => {
+          setPrefs(sanitizePreferences(event.payload));
+        });
       } catch (error) {
         console.warn("Could not set up overlay listeners", error);
       }
@@ -229,10 +376,13 @@ export default function App() {
 
     void setupListeners();
     return () => {
+      window.removeEventListener("storage", handleStorage);
       unlistenStart?.();
       unlistenStop?.();
       unlistenLevel?.();
       unlistenCaptureStatus?.();
+      unlistenWaveformStyle?.();
+      unlistenPreferences?.();
     };
   }, [startDictation, stopDictation]);
 
@@ -315,43 +465,89 @@ export default function App() {
     }
   };
 
+  const waveTone = resolveEffectivePillTone(prefs.pillTheme);
+  const isLightPill = waveTone === "dark";
+  const pillSurfaceClass = isLightPill
+    ? "border-[#D8D1C4] bg-[#FAF8F5] text-[#1C1B18] shadow-xl"
+    : "border-white/15 bg-[#121216] text-zinc-100 shadow-2xl";
+  const subtleTextClass = isLightPill ? "text-[#6E6A61]" : "text-zinc-300";
+  const iconButtonClass = isLightPill
+    ? "text-[#6E6A61] hover:bg-[#ECE7DD] hover:text-[#1C1B18]"
+    : "text-zinc-400 hover:bg-white/10 hover:text-zinc-100";
+
+  const expandedSizeClass =
+    prefs.pillSize === "compact"
+      ? "h-8 px-2 gap-1.5 min-w-[196px]"
+      : prefs.pillSize === "spacious"
+        ? "h-12 px-3 gap-3 min-w-[276px]"
+        : "h-10 px-2.5 gap-2.5 min-w-[236px]";
+  const collapsedSizeClass =
+    prefs.pillSize === "compact"
+      ? "h-6 px-1.5 min-w-[38px]"
+      : prefs.pillSize === "spacious"
+        ? "h-8 px-2.5 min-w-[50px]"
+        : "h-7 px-2 min-w-[44px]";
+  const liveWords = countWords(liveText);
+
   return (
     <div className="relative flex h-screen w-screen flex-col items-center justify-end pb-2 pointer-events-none select-none bg-transparent">
       {/* Floating Notice Toast above Pill */}
       {notice && (
-        <div className="pointer-events-auto mb-2.5 max-w-[340px] rounded-2xl border border-white/10 bg-[#121216]/95 px-3.5 py-2 text-center shadow-2xl">
-          <p className={`text-xs font-medium ${notice.isError ? "text-rose-400" : "text-emerald-400"}`}>
+        <div
+          style={{ opacity: prefs.pillOpacity }}
+          className={`pointer-events-auto mb-2.5 max-w-[340px] rounded-2xl border px-3.5 py-2 text-center ${pillSurfaceClass}`}
+        >
+          <p
+            className={`text-xs font-medium ${
+              notice.isError
+                ? isLightPill
+                  ? "text-rose-700"
+                  : "text-rose-400"
+                : isLightPill
+                  ? "text-emerald-700"
+                  : "text-emerald-400"
+            }`}
+          >
             {notice.title}
           </p>
-          {notice.detail && <p className="mt-0.5 truncate text-[11px] text-zinc-300">{notice.detail}</p>}
+          {notice.detail && <p className={`mt-0.5 truncate text-[11px] ${subtleTextClass}`}>{notice.detail}</p>}
         </div>
       )}
 
-      {/* Live preview text while speaking (streaming snapshot) */}
+      {/* Live preview text while speaking */}
       {captureState === "listening" && liveText && !notice && (
-        <div className="pointer-events-auto mb-2.5 max-w-[340px] rounded-2xl border border-white/10 bg-[#121216]/95 px-3.5 py-2 text-center shadow-2xl">
-          <p className="truncate text-[11px] text-zinc-200">{liveText}</p>
+        <div
+          style={{ opacity: prefs.pillOpacity }}
+          className={`pointer-events-auto mb-2.5 flex max-w-[360px] items-center gap-2 rounded-2xl border px-3.5 py-2 ${pillSurfaceClass}`}
+        >
+          <p className={`truncate text-[11px] ${subtleTextClass}`}>{liveText}</p>
+          {prefs.showLiveWordCount && (
+            <span className={`shrink-0 text-[10px] font-medium tabular-nums ${subtleTextClass}`}>
+              {liveWords}w
+            </span>
+          )}
         </div>
       )}
 
-      {/* Wispr Flow-style Bottom Pill */}
+      {/* Floating Flow Bar Pill */}
       <div
         data-tauri-drag-region
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        className={`pointer-events-auto flex items-center justify-between rounded-full border border-white/15 bg-[#121216]/95 transition-all duration-200 ${
-          expanded ? "h-10 px-2.5 gap-2.5 min-w-[232px]" : "h-7 px-2 min-w-[44px]"
+        style={{ opacity: prefs.pillOpacity }}
+        className={`pointer-events-auto flex items-center justify-between rounded-full border transition-all duration-200 ${pillSurfaceClass} ${
+          expanded ? expandedSizeClass : collapsedSizeClass
         }`}
       >
         {!expanded ? (
           <button
             type="button"
             onClick={() => void handleToggleDictation()}
-            className="flex h-full w-full items-center justify-center text-zinc-300"
+            className={`flex h-full w-full items-center justify-center ${subtleTextClass}`}
             title="Click or press Ctrl+Alt+Space to dictate"
             aria-label="Dictate"
           >
-            <Mic className="h-3.5 w-3.5" />
+            {prefs.incognitoMode ? <EyeOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
           </button>
         ) : (
           <>
@@ -361,8 +557,10 @@ export default function App() {
               onClick={() => void handleToggleDictation()}
               className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
                 captureState === "listening"
-                  ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
-                  : "bg-white/10 text-zinc-100 hover:bg-white/15"
+                  ? "bg-rose-500/20 text-rose-500 hover:bg-rose-500/30"
+                  : isLightPill
+                    ? "bg-[#ECE7DD] text-[#1C1B18] hover:bg-[#E1DACD]"
+                    : "bg-white/10 text-zinc-100 hover:bg-white/15"
               }`}
               title={captureState === "listening" ? "Stop dictation" : "Start dictation"}
             >
@@ -375,35 +573,49 @@ export default function App() {
               )}
             </button>
 
-            <div className="flex flex-1 items-center justify-center px-1">
+            <div className="flex flex-1 items-center justify-center gap-2 px-1">
               {captureState === "listening" ? (
-                <div className="flex h-5 items-center gap-[3px]">
-                  {PILL_WAVE_BARS.map((weight, i) => {
-                    const heightPct = Math.max(22, Math.min(100, Math.round((0.18 + audioLevel * weight) * 100)));
-                    return (
-                      <span
-                        key={i}
-                        style={{ height: `${heightPct}%` }}
-                        className="w-[2.5px] rounded-full bg-white transition-all duration-75"
-                      />
-                    );
-                  })}
-                </div>
+                <>
+                  <WaveformVisualizer style={prefs.waveformStyle} level={audioLevel} tone={waveTone} />
+                  {prefs.showLiveTimer && (
+                    <span className={`text-[10px] font-medium tabular-nums ${subtleTextClass}`}>
+                      {formatElapsedTimer(elapsedMs)}
+                    </span>
+                  )}
+                </>
               ) : captureState === "processing" ? (
-                <span className="text-xs font-medium text-zinc-300">Transcribing…</span>
+                <span className={`text-xs font-medium ${subtleTextClass}`}>Transcribing…</span>
               ) : (
-                <span className="text-[11px] font-medium text-zinc-300">Ctrl + Alt + Space</span>
+                <span className={`flex items-center gap-1 text-[11px] font-medium ${subtleTextClass}`}>
+                  {prefs.incognitoMode && <EyeOff className="h-3 w-3" />}
+                  <span>
+                    {prefs.dictationMode === "toggle" ? "Tap Ctrl+Alt+Space" : "Ctrl + Alt + Space"}
+                  </span>
+                </span>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void openDashboard()}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-zinc-100 transition-colors"
-              title="Open Kaizflow Hub"
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-            </button>
+            {captureState === "listening" ? (
+              <button
+                type="button"
+                onClick={() => void cancelDictation()}
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${iconButtonClass}`}
+                title="Cancel dictation (Esc)"
+                aria-label="Cancel dictation"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void openDashboard()}
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${iconButtonClass}`}
+                title="Open Kaizflow Hub"
+                aria-label="Open Kaizflow Hub"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+              </button>
+            )}
           </>
         )}
       </div>
